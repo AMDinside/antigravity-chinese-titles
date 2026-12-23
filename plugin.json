@@ -1,0 +1,18 @@
+{
+  "name": "chinese-titles",
+  "displayName": "中文会话标题",
+  "description": "自动将 Antigravity 会话列表中的英文或缺失标题改为简洁的中文标题，并提供历史会话批量中文化技能。",
+  "version": "1.0.0",
+  "author": {
+    "name": "AMDinside",
+    "url": "https://github.com/AMDinside"
+  },
+  "homepage": "https://github.com/AMDinside/antigravity-chinese-titles",
+  "repository": "https://github.com/AMDinside/antigravity-chinese-titles",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "把所有历史英文会话标题批量改成中文",
+    "检查当前会话列表里有哪些标题还不是中文",
+    "重新为当前会话起一个更准确的中文标题"
+  ]
+}

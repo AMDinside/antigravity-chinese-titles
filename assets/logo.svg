@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+  </defs>
+  <!-- Conversation bubble with ~10% margin -->
+  <path d="M26 22h76a14 14 0 0 1 14 14v44a14 14 0 0 1-14 14H60l-22 18v-18H26a14 14 0 0 1-14-14V36a14 14 0 0 1 14-14z"
+        fill="url(#bg)" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="2"/>
+  <!-- Stylized geometric "中" -->
+  <rect x="37" y="45" width="54" height="28" rx="4" fill="none" stroke="#FFFFFF" stroke-width="8" stroke-linejoin="round"/>
+  <line x1="64" y1="32" x2="64" y2="85" stroke="#FFFFFF" stroke-width="8" stroke-linecap="round"/>
+</svg>
