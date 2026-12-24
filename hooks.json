@@ -6,13 +6,6 @@
         "command": "py -3 -X utf8 ./scripts/cn_title.py hook",
         "timeout": 8
       }
-    ],
-    "Stop": [
-      {
-        "type": "command",
-        "command": "py -3 -X utf8 ./scripts/cn_title.py hook",
-        "timeout": 8
-      }
     ]
   }
 }

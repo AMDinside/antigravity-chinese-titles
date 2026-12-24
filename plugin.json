@@ -2,7 +2,7 @@
   "name": "chinese-titles",
   "displayName": "中文会话标题",
   "description": "自动将 Antigravity 会话列表中的英文或缺失标题改为简洁的中文标题，并提供历史会话批量中文化技能。",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": {
     "name": "AMDinside",
     "url": "https://github.com/AMDinside"

@@ -4,20 +4,18 @@
 
 ## 解决什么问题
 
-Antigravity 自动生成的会话标题写入在 `annotations.title` 中，有时会以英文输出（例如 `Translate Chat Titles To Chinese`、`V2RayN System Proxy Vs Browser Extension`）。本插件通过轻量的生命周期 Hook 与技能，让新旧会话都能稳定保持简洁自然的中文标题。
+Antigravity 自动生成的会话标题写入在 `annotations.title` 中，有时会以英文输出（例如 `Translate Chat Titles To Chinese`、`Gemini Network Connection Troubleshooting`）。本插件通过轻量的生命周期 Hook 与技能，让新旧会话都能稳定保持简洁自然的中文标题。
 
 ## 工作原理
 
-1. **零打扰自动检查（`PreInvocation` Hook）**
-   - 仅在每轮对话首次模型调用前（`invocationNum == 0`）运行一次，中间工具调用步骤零延迟跳过。
-   - **已有中文标题**：直接放行，**0 额外 Token、0 额外工具调用**，绝不覆盖你手动起好的中文/中英混合标题。
-   - **英文或空标题**：注入一条极简提示，让模型在完成本轮任务的同时顺手拟定 4–16 字的简洁中文标题（保留 `V2RayN`、`Acrobat`、`Docker`、`RustDesk` 等专有名词）并写入。
-   - 状态记录在会话 `artifactDirectoryPath/scratch/.chinese_titles_state.json`，同一英文标题自动去重，不会反复提醒。
-2. **回合结束兜底（`Stop` Hook）**
-   - 若回合结束时标题仍为空或被系统异步写回英文，自动从用户输入或会话摘要中提取简洁中文标题并静默写入（零额外模型轮次，尽量不截断英文单词）。
-   - 异常情况下自动 fail-open，绝不阻塞正常对话。
-3. **历史会话批量中文化（`chinese-title` Skill）**
-   - 对话中直接说「把所有历史英文会话标题批量改成中文」或使用 `/chinese-title`，即可扫描所有历史英文会话，由模型统一拟定高质量中文标题并批量写入。
+1. **双模式自适应 `PreInvocation` Hook**（仅在每轮对话首次模型调用前 `invocationNum == 0` 触发）
+   - **当 Hook 子进程未注入 `ANTIGRAVITY_LS_ADDRESS` / `ANTIGRAVITY_CSRF_TOKEN` 时（Antigravity 桌面版默认行为）**：
+     - 读取本地会话 `artifactDirectoryPath/scratch/.chinese_titles_state.json`。
+     - 若该会话已标记完成（`done: true`），**0ms、0 Token 彻底静默**。
+     - 否则（新建会话），注入一条极简提示（每会话最多 2 次），让模型在完成本轮任务时顺手运行 `cn_title.py ensure --id <id> --title "<4-16字中文标题>"`；`ensure` 在工具 Shell（具备 LS 环境变量）中检测当前标题，**已含中文则自动跳过**，为空或英文则写入中文标题，并标记 `done: true`，此后永久静默。
+   - **当 Hook 子进程具备 LS 环境变量时**：直接通过 `ConversationService` 精确检查与兜底，已有中文直接静默跳过。
+2. **历史会话批量中文化（`chinese-title` Skill）**
+   - 对话中直接说「把所有历史英文会话标题批量改成中文」或使用 `/chinese-title`，即可扫描所有历史英文会话，由模型统一拟定高质量中文标题并批量写入（自动标记 `done: true`）。
 
 ## 环境要求
 
@@ -44,7 +42,11 @@ git clone https://github.com/AMDinside/antigravity-chinese-titles.git ~/.gemini/
 sed -i.bak 's/py -3 -X utf8/python3 -X utf8/g' ~/.gemini/config/plugins/chinese-titles/hooks.json && rm ~/.gemini/config/plugins/chinese-titles/hooks.json.bak
 ```
 
-安装完成后插件默认自动启用（如桌面端「插件」列表未立即刷新，刷新或重启客户端即可）。
+安装完成后插件默认自动启用。如你已有不少历史中文会话，可运行一次 `sync-state` 让后续打开它们时完全静默：
+
+```powershell
+py -3 -X utf8 "$env:USERPROFILE\.gemini\config\plugins\chinese-titles\scripts\cn_title.py" sync-state --include-archived
+```
 
 ## 命令行用法
 
@@ -55,7 +57,10 @@ py -3 -X utf8 "$env:USERPROFILE\.gemini\config\plugins\chinese-titles\scripts\cn
 # 列出所有非中文/空标题会话（可加 --include-archived / --json）
 py -3 -X utf8 "$env:USERPROFILE\.gemini\config\plugins\chinese-titles\scripts\cn_title.py" list --missing-only
 
-# 单独修改某条会话标题
+# 仅在当前标题为空或无中文时更新，并标记为已完成
+py -3 -X utf8 "$env:USERPROFILE\.gemini\config\plugins\chinese-titles\scripts\cn_title.py" ensure --id "<会话ID>" --title "<中文标题>"
+
+# 强制修改某条会话标题
 py -3 -X utf8 "$env:USERPROFILE\.gemini\config\plugins\chinese-titles\scripts\cn_title.py" set --id "<会话ID>" --title "<中文标题>"
 
 # 批量本地提取兜底预览（不消耗大模型 Token）
@@ -63,6 +68,9 @@ py -3 -X utf8 "$env:USERPROFILE\.gemini\config\plugins\chinese-titles\scripts\cn
 
 # 通过 UTF-8 JSON 映射批量写入标题
 '{"<id-1>": "<中文标题1>", "<id-2>": "<中文标题2>"}' | py -3 -X utf8 "$env:USERPROFILE\.gemini\config\plugins\chinese-titles\scripts\cn_title.py" batch-apply
+
+# 将已有中文标题的会话标记为已完成（Hook 永久静默）
+py -3 -X utf8 "$env:USERPROFILE\.gemini\config\plugins\chinese-titles\scripts\cn_title.py" sync-state --include-archived
 ```
 
 ## 目录结构
@@ -70,7 +78,7 @@ py -3 -X utf8 "$env:USERPROFILE\.gemini\config\plugins\chinese-titles\scripts\cn
 ```text
 chinese-titles/
 ├── plugin.json                      # 插件清单
-├── hooks.json                       # PreInvocation & Stop Hook 配置
+├── hooks.json                       # PreInvocation Hook 配置
 ├── assets/
 │   └── logo.svg                     # 插件图标
 ├── scripts/

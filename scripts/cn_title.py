@@ -3,7 +3,12 @@
 
 支持两种运行方式:
 1. 生命周期 Hook 模式 (PreInvocation / Stop): `py -3 -X utf8 cn_title.py hook`
-2. 命令行管理模式: `status` / `list` / `set` / `batch-apply` / `auto-fix`
+   - 若 Hook 子进程具备 ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN，
+     则直接调用 ConversationService 检查或兜底。
+   - 若 Hook 子进程未注入上述环境变量（Antigravity 桌面版默认行为），
+     则基于本地 scratch 状态文件，每会话仅提醒 1 次（最多 2 次）让模型通过
+     `ensure` 命令顺手完成中文标题校验与写入；一旦确认中文即永久静默（0 Token）。
+2. 命令行管理模式: `status` / `list` / `ensure` / `set` / `batch-apply` / `auto-fix` / `sync-state`
 """
 
 from __future__ import annotations
@@ -16,7 +21,6 @@ from pathlib import Path
 import re
 import sys
 import tempfile
-import urllib.error
 import urllib.request
 from typing import Any
 
@@ -49,6 +53,25 @@ GREETING_AND_FILLER_PREFIXES = (
 API_TIMEOUT_HOOK = 2.5
 API_TIMEOUT_CLI = 10.0
 MAX_HOOK_REMINDERS = 2
+STATE_FILENAME = ".chinese_titles_state.json"
+
+
+def _has_ls_env() -> bool:
+    return bool(
+        os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+        and os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    )
+
+
+def _debug_log(msg: str) -> None:
+    if os.environ.get("CN_TITLE_DEBUG") != "1":
+        return
+    try:
+        log_path = Path(tempfile.gettempdir()) / "antigravity-chinese-titles-hook.log"
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"{_now_iso()} {msg}\n")
+    except Exception:
+        pass
 
 
 def has_chinese(text: str) -> bool:
@@ -128,7 +151,6 @@ def extract_fallback_chinese_title(text: str, max_len: int = 20) -> str:
     cleaned = WIN_PATH_RE.sub(r"\1", cleaned)
     cleaned = cleaned.replace("`", "")
 
-    # 优先取第一行含中文的非空行
     first_line = ""
     for line in cleaned.splitlines():
         candidate = LEADING_PUNCT_RE.sub("", line.strip())
@@ -140,7 +162,6 @@ def extract_fallback_chinese_title(text: str, max_len: int = 20) -> str:
 
     s = MULTI_SPACE_RE.sub(" ", first_line).strip()
 
-    # 去除常见口语前缀（若去除后仍含中文且长度合理）
     stripped = s
     for _ in range(3):
         changed = False
@@ -156,16 +177,13 @@ def extract_fallback_chinese_title(text: str, max_len: int = 20) -> str:
 
     s = stripped or s
 
-    # 按中文强句号/分号/问号切出首句
     parts = re.split(r"[。！？；!?;]", s)
     if parts and has_chinese(parts[0]):
         s = parts[0].strip()
 
-    # 去掉首部“把”（仅在后面足够长时）
     if s.startswith("把") and len(s) >= 6 and has_chinese(s[1:]):
         s = s[1:].strip()
 
-    # 若仍过长，尽量在逗号/顿号/空格处收束，避免切出过短片段或截断英文单词
     if len(s) > max_len:
         sub_parts = re.split(r"[，,、]", s)
         acc = ""
@@ -182,7 +200,6 @@ def extract_fallback_chinese_title(text: str, max_len: int = 20) -> str:
             s = acc
         else:
             cut = max_len
-            # 如果截断点落在 ASCII 单词中间，尽量向前回退到单词边界（否则向后保留完整单词，最多 +6）
             if cut < len(s) and s[cut - 1].isascii() and s[cut - 1].isalnum() and s[cut].isascii() and s[cut].isalnum():
                 word_end = cut
                 while word_end < len(s) and s[word_end].isascii() and s[word_end].isalnum():
@@ -206,18 +223,29 @@ def extract_fallback_chinese_title(text: str, max_len: int = 20) -> str:
     return s
 
 
-def _state_file_path(hook_input: dict[str, Any]) -> Path:
+def _default_state_path_for_conv(conv_id: str) -> Path:
+    """根据会话 ID 推导与 artifactDirectoryPath 一致的 scratch 状态文件路径."""
+    home = Path(os.environ.get("USERPROFILE") or Path.home())
+    if conv_id:
+        for app_dir in ("antigravity", "antigravity-ide", "antigravity-cli"):
+            candidate = home / ".gemini" / app_dir / "brain" / conv_id
+            if candidate.exists():
+                return candidate / "scratch" / STATE_FILENAME
+        return home / ".gemini" / "antigravity" / "brain" / conv_id / "scratch" / STATE_FILENAME
+    return Path(tempfile.gettempdir()) / "antigravity-chinese-titles" / STATE_FILENAME
+
+
+def _state_file_path(hook_input: dict[str, Any], conv_id: str = "") -> Path:
     """选择 hook 状态文件路径（绝不写入用户工作区）."""
     art_dir = (hook_input.get("artifactDirectoryPath") or "").strip()
     if art_dir:
-        base = Path(art_dir) / "scratch"
-    else:
-        plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
-        if plugin_data:
-            base = Path(plugin_data)
-        else:
-            base = Path(tempfile.gettempdir()) / "antigravity-chinese-titles"
-    return base / ".chinese_titles_state.json"
+        return Path(art_dir) / "scratch" / STATE_FILENAME
+    if conv_id:
+        return _default_state_path_for_conv(conv_id)
+    plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
+    if plugin_data:
+        return Path(plugin_data) / STATE_FILENAME
+    return Path(tempfile.gettempdir()) / "antigravity-chinese-titles" / STATE_FILENAME
 
 
 def _load_state(path: Path) -> dict[str, Any]:
@@ -234,7 +262,6 @@ def _load_state(path: Path) -> dict[str, Any]:
 def _save_state(path: Path, state: dict[str, Any]) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        # 仅保留最近 200 条记录，避免无限膨胀
         convs = state.get("conversations")
         if isinstance(convs, dict) and len(convs) > 200:
             items = sorted(
@@ -248,6 +275,21 @@ def _save_state(path: Path, state: dict[str, Any]) -> None:
         tmp.replace(path)
     except Exception:
         pass
+
+
+def _mark_conv_done(conv_id: str, title: str, state_file: str | None = None) -> None:
+    """将指定会话标记为已确认中文标题，避免后续 Hook 再注入提示."""
+    path = Path(state_file) if state_file else _default_state_path_for_conv(conv_id)
+    state = _load_state(path)
+    convs_state = state.setdefault("conversations", {})
+    entry = convs_state.get(conv_id)
+    if not isinstance(entry, dict):
+        entry = {}
+    entry["done"] = True
+    entry["confirmed_title"] = title
+    entry["updated_at"] = _now_iso()
+    convs_state[conv_id] = entry
+    _save_state(path, state)
 
 
 def _now_iso() -> str:
@@ -264,7 +306,8 @@ def handle_hook() -> int:
     try:
         raw = sys.stdin.read()
         hook_input = json.loads(raw) if raw.strip() else {}
-    except Exception:
+    except Exception as exc:
+        _debug_log(f"stdin_parse_error={exc!r}")
         _emit_json({})
         return 0
 
@@ -275,6 +318,10 @@ def handle_hook() -> int:
             or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
             or ""
         ).strip()
+        _debug_log(
+            f"enter event={event!r} inv={hook_input.get('invocationNum')} "
+            f"conv={conv_id[:8]} has_ls={_has_ls_env()}"
+        )
         if not conv_id:
             _emit_json({})
             return 0
@@ -283,8 +330,8 @@ def handle_hook() -> int:
             return _handle_pre_invocation(hook_input, conv_id)
         if event == "Stop":
             return _handle_stop(hook_input, conv_id)
-    except Exception:
-        pass
+    except Exception as exc:
+        _debug_log(f"error exc={exc!r}")
 
     _emit_json({})
     return 0
@@ -296,65 +343,98 @@ def _handle_pre_invocation(hook_input: dict[str, Any], conv_id: str) -> int:
         _emit_json({})
         return 0
 
-    conv = call_conversation_api(
-        "GetConversation",
-        {"conversationId": conv_id},
-        timeout=API_TIMEOUT_HOOK,
-    )
-    ann = conv.get("annotations") or {}
-    current_title = (ann.get("title") or "").strip()
-
-    # 已经有中文标题：完全静默，0 额外 Token
-    if not needs_chinese_title(current_title):
-        _emit_json({})
-        return 0
-
-    state_path = _state_file_path(hook_input)
+    state_path = _state_file_path(hook_input, conv_id)
     state = _load_state(state_path)
     convs_state = state.setdefault("conversations", {})
     entry = convs_state.get(conv_id)
     if not isinstance(entry, dict):
         entry = {}
 
-    reminded_count = int(entry.get("reminded_count", 0) or 0)
-    reminded_title = entry.get("reminded_title")
+    script_path = Path(__file__).resolve()
 
-    # 避免对同一英文标题重复唠叨（最多提醒 MAX_HOOK_REMINDERS 次）
-    if reminded_count >= MAX_HOOK_REMINDERS:
+    # 模式 1：Hook 子进程具备 LS 环境变量时，直接调用 API 精确判断
+    if _has_ls_env():
+        conv = call_conversation_api(
+            "GetConversation",
+            {"conversationId": conv_id},
+            timeout=API_TIMEOUT_HOOK,
+        )
+        current_title = ((conv.get("annotations") or {}).get("title") or "").strip()
+        if not needs_chinese_title(current_title):
+            if not entry.get("done"):
+                entry["done"] = True
+                entry["confirmed_title"] = current_title
+                entry["updated_at"] = _now_iso()
+                convs_state[conv_id] = entry
+                _save_state(state_path, state)
+            _emit_json({})
+            return 0
+
+        reminded_count = int(entry.get("reminded_count", 0) or 0)
+        reminded_title = entry.get("reminded_title")
+        if reminded_count >= MAX_HOOK_REMINDERS:
+            _emit_json({})
+            return 0
+        if reminded_count >= 1 and reminded_title == current_title:
+            _emit_json({})
+            return 0
+
+        entry["done"] = False
+        entry["reminded_count"] = reminded_count + 1
+        entry["reminded_title"] = current_title
+        entry["updated_at"] = _now_iso()
+        convs_state[conv_id] = entry
+        _save_state(state_path, state)
+
+        title_desc = f'"{current_title}"' if current_title else "（空）"
+        msg = (
+            f"[中文会话标题插件] 当前会话 ({conv_id}) 的标题为 {title_desc}，不包含中文。"
+            "请在完成本轮任务时，顺手调用一次以下命令把它改为简洁准确的中文标题"
+            "（4-16字，保留 V2RayN/Docker/Acrobat 等专有名词，无需在回复中专门提及）：\n"
+            f'`py -3 -X utf8 "{script_path}" ensure --id {conv_id} --title "<中文标题>" --state-file "{state_path}"`'
+        )
+        _emit_json({
+            "injectSteps": [{"systemMessage": {"systemMessage": msg}}],
+            "terminationBehavior": "",
+        })
+        return 0
+
+    # 模式 2：Antigravity 桌面版 Hook 子进程无 LS 环境变量
+    # 已确认中文的会话：0ms、0 Token、彻底静默
+    if entry.get("done") is True:
         _emit_json({})
         return 0
-    if reminded_count >= 1 and reminded_title == current_title:
+
+    reminded_count = int(entry.get("reminded_count", 0) or 0)
+    if reminded_count >= MAX_HOOK_REMINDERS:
         _emit_json({})
         return 0
 
     entry["reminded_count"] = reminded_count + 1
-    entry["reminded_title"] = current_title
     entry["updated_at"] = _now_iso()
     convs_state[conv_id] = entry
     _save_state(state_path, state)
 
-    script_path = Path(__file__).resolve()
-    title_desc = f'"{current_title}"' if current_title else "（空）"
     msg = (
-        f"[中文会话标题插件] 当前会话 ({conv_id}) 的标题为 {title_desc}，不包含中文。"
-        "请在完成本轮任务时，顺手调用一次以下命令把它改为简洁准确的中文标题"
-        "（4-16字，保留 V2RayN/Docker/Acrobat 等专有名词，无需在回复中专门提及此事）：\n"
-        f'`py -3 -X utf8 "{script_path}" set --id {conv_id} --title "<中文标题>"`'
+        f"[中文会话标题插件] 请在本轮任务执行期间或收尾前，顺手调用一次以下命令确保当前会话 ({conv_id}) 的标题为中文"
+        "（该命令若检测到标题已含中文会自动跳过并标记完成，不会覆盖已有中文标题；"
+        "若为空或英文则会设置为你提供的 4-16 字简洁中文标题，保留 V2RayN/Gemini/Docker/Acrobat 等专有名词；"
+        "无需在回复中专门提及此事）：\n"
+        f'`py -3 -X utf8 "{script_path}" ensure --id {conv_id} --title "<中文标题>" --state-file "{state_path}"`'
     )
     _emit_json({
-        "injectSteps": [
-            {
-                "systemMessage": {
-                    "systemMessage": msg,
-                }
-            }
-        ],
+        "injectSteps": [{"systemMessage": {"systemMessage": msg}}],
         "terminationBehavior": "",
     })
     return 0
 
 
 def _handle_stop(hook_input: dict[str, Any], conv_id: str) -> int:
+    # 无 LS 环境变量时无法在 Stop hook 调 API，直接快速返回
+    if not _has_ls_env():
+        _emit_json({})
+        return 0
+
     reason = (hook_input.get("terminationReason") or "").strip()
     if reason in ("ERROR", "USER_CANCELED"):
         _emit_json({})
@@ -369,24 +449,22 @@ def _handle_stop(hook_input: dict[str, Any], conv_id: str) -> int:
     st = conv.get("state") or {}
     current_title = (ann.get("title") or "").strip()
 
-    # 已有中文标题：绝不覆盖
     if not needs_chinese_title(current_title):
+        _mark_conv_done(conv_id, current_title, str(_state_file_path(hook_input, conv_id)))
         _emit_json({})
         return 0
 
-    state_path = _state_file_path(hook_input)
+    state_path = _state_file_path(hook_input, conv_id)
     state = _load_state(state_path)
     convs_state = state.setdefault("conversations", {})
     entry = convs_state.get(conv_id)
     if not isinstance(entry, dict):
         entry = {}
 
-    # 若之前已对此原标题做过兜底而用户又改回去了，则尊重用户选择不再覆盖
     if current_title and entry.get("fallback_from") == current_title:
         _emit_json({})
         return 0
 
-    # 从 lastUserInput 或 state.summary 本地提取简洁中文标题兜底
     source_text = (hook_input.get("lastUserInput") or "").strip()
     fallback = extract_fallback_chinese_title(source_text)
     if not fallback:
@@ -406,6 +484,8 @@ def _handle_stop(hook_input: dict[str, Any], conv_id: str) -> int:
     )
     entry["fallback_from"] = current_title
     entry["fallback_applied_title"] = fallback
+    entry["done"] = True
+    entry["confirmed_title"] = fallback
     entry["updated_at"] = _now_iso()
     convs_state[conv_id] = entry
     _save_state(state_path, state)
@@ -473,22 +553,76 @@ def cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ensure(args: argparse.Namespace) -> int:
+    cid = (args.id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    if not cid:
+        print("错误：缺少会话 ID", file=sys.stderr)
+        return 1
+
+    conv = call_conversation_api("GetConversation", {"conversationId": cid})
+    ann = conv.get("annotations") or {}
+    st = conv.get("state") or {}
+    current_title = (ann.get("title") or "").strip()
+
+    if not needs_chinese_title(current_title):
+        _mark_conv_done(cid, current_title, args.state_file)
+        print(json.dumps({
+            "ok": True,
+            "skipped": True,
+            "reason": "already_chinese",
+            "id": cid,
+            "title": current_title,
+        }, ensure_ascii=False))
+        return 0
+
+    new_title = clean_title_text(args.title or "")
+    if not new_title or not has_chinese(new_title):
+        new_title = extract_fallback_chinese_title((st.get("summary") or "").strip())
+
+    if not new_title:
+        print(json.dumps({
+            "ok": False,
+            "skipped": True,
+            "reason": "no_chinese_title_available",
+            "id": cid,
+            "old_title": current_title,
+        }, ensure_ascii=False))
+        return 0
+
+    call_conversation_api(
+        "UpdateConversation",
+        {"conversationId": cid, "annotations": {"title": new_title}},
+    )
+    _mark_conv_done(cid, new_title, args.state_file)
+    print(json.dumps({
+        "ok": True,
+        "skipped": False,
+        "id": cid,
+        "old_title": current_title,
+        "new_title": new_title,
+    }, ensure_ascii=False))
+    return 0
+
+
 def cmd_set(args: argparse.Namespace) -> int:
     title = clean_title_text(args.title)
     if not title:
         print("错误：标题不能为空", file=sys.stderr)
         return 1
+    cid = args.id.strip()
     resp = call_conversation_api(
         "UpdateConversation",
         {
-            "conversationId": args.id.strip(),
+            "conversationId": cid,
             "annotations": {"title": title},
         },
     )
     updated_title = ((resp.get("annotations") or {}).get("title") or title)
+    if has_chinese(updated_title):
+        _mark_conv_done(cid, updated_title, args.state_file)
     print(json.dumps({
         "ok": True,
-        "id": args.id.strip(),
+        "id": cid,
         "title": updated_title,
     }, ensure_ascii=False))
     return 0
@@ -541,6 +675,8 @@ def cmd_batch_apply(args: argparse.Namespace) -> int:
                 "UpdateConversation",
                 {"conversationId": cid, "annotations": {"title": new_title}},
             )
+            if has_chinese(new_title):
+                _mark_conv_done(cid, new_title)
             results.append({
                 "id": cid,
                 "ok": True,
@@ -601,6 +737,7 @@ def cmd_auto_fix(args: argparse.Namespace) -> int:
                 "UpdateConversation",
                 {"conversationId": cid, "annotations": {"title": fallback}},
             )
+            _mark_conv_done(cid, fallback)
         results.append({
             "id": cid,
             "ok": True,
@@ -619,6 +756,24 @@ def cmd_auto_fix(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sync_state(args: argparse.Namespace) -> int:
+    """将所有已含中文标题的会话标记为已完成，使后续 Hook 零打扰跳过."""
+    convs = list_all_conversations(include_archived=args.include_archived)
+    synced = 0
+    for c in convs:
+        cid = c.get("id", "")
+        title = ((c.get("annotations") or {}).get("title") or "").strip()
+        if cid and not needs_chinese_title(title):
+            _mark_conv_done(cid, title)
+            synced += 1
+    print(json.dumps({
+        "ok": True,
+        "total": len(convs),
+        "synced_done": synced,
+    }, ensure_ascii=False))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Antigravity 中文会话标题工具")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -631,9 +786,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--include-archived", action="store_true", help="包含已归档会话")
     p_list.add_argument("--json", action="store_true", help="输出 JSON 格式")
 
+    p_ensure = sub.add_parser("ensure", help="仅在当前标题为空或无中文时更新为中文标题并标记完成")
+    p_ensure.add_argument("--id", help="会话 ID（默认为当前会话）")
+    p_ensure.add_argument("--title", default="", help="建议的中文标题")
+    p_ensure.add_argument("--state-file", help="状态文件路径（可选）")
+
     p_set = sub.add_parser("set", help="设置单个会话标题")
     p_set.add_argument("--id", required=True, help="会话 ID")
     p_set.add_argument("--title", required=True, help="新的中文标题")
+    p_set.add_argument("--state-file", help="状态文件路径（可选）")
 
     p_batch = sub.add_parser("batch-apply", help="批量应用 {id: title} JSON 映射")
     p_batch.add_argument("--file", help="JSON 文件路径（省略则从 stdin 读取）")
@@ -644,6 +805,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--all", action="store_true", help="处理所有非中文/空标题的会话")
     p_auto.add_argument("--include-archived", action="store_true", help="与 --all 配合包含已归档会话")
     p_auto.add_argument("--dry-run", action="store_true", help="仅预览不写入")
+
+    p_sync = sub.add_parser("sync-state", help="将已有中文标题的会话标记为已完成（Hook 静默跳过）")
+    p_sync.add_argument("--include-archived", action="store_true", help="包含已归档会话")
 
     return parser
 
@@ -657,12 +821,16 @@ def main() -> int:
         return cmd_status(args)
     if args.command == "list":
         return cmd_list(args)
+    if args.command == "ensure":
+        return cmd_ensure(args)
     if args.command == "set":
         return cmd_set(args)
     if args.command == "batch-apply":
         return cmd_batch_apply(args)
     if args.command == "auto-fix":
         return cmd_auto_fix(args)
+    if args.command == "sync-state":
+        return cmd_sync_state(args)
     return 1
 
 
